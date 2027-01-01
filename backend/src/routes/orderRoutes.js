@@ -6,7 +6,8 @@ const {
   placeOrder,
   getMyOrders,
   getOrderById,
-  cancelOrder
+  cancelOrder,
+  verifyRazorpayPayment
 } = require("../controllers/orderController");
 
 const { protect } = require("../middleware/authMiddleware");
@@ -25,5 +26,7 @@ router.patch("/:orderId/cancel", cancelOrder);
 
 // Get single order details
 router.get("/:orderId", getOrderById);
+
+router.post("/verify-payment", verifyRazorpayPayment);
 
 module.exports = router;

@@ -1,9 +1,12 @@
 
 const mongoose = require("mongoose");
+const crypto = require("crypto");
+
 const Order = require("../models/Order");
 const Cart = require("../models/Cart");
 const Address = require("../models/Address");
 const Product = require("../models/Product");
+const razorpay = require("../config/razorpay");
 
 // Generate order number
 const generateOrderNumber = () => {
@@ -116,8 +119,21 @@ const placeOrder = async (req, res, next) => {
       country: address.country
     };
 
+    // Create Razorpay order if online payment is selected
+    let razorpayOrder = null;
+    const orderNumber = generateOrderNumber();
+
+    if (paymentMethod === "razorpay") {
+      razorpayOrder = await razorpay.orders.create({
+        amount: Math.round(totalAmount * 100),
+        currency: "INR",
+        receipt: orderNumber
+      });
+    }
+
+    // Create MongoDB order
     const order = await Order.create({
-      orderNumber: generateOrderNumber(),
+      orderNumber,
       user: req.user._id,
       items: orderItems,
       shippingAddress,
@@ -128,10 +144,16 @@ const placeOrder = async (req, res, next) => {
       totalAmount,
       paymentMethod,
       paymentStatus: "pending",
+
+      razorpayOrderId: razorpayOrder
+        ? razorpayOrder.id
+        : "",
+
       orderStatus: paymentMethod === "cod" ? "confirmed" : "pending",
       notes: notes || ""
     });
 
+    // Update product stock
     const updatedProducts = [];
 
     for (const item of orderItems) {
@@ -166,6 +188,7 @@ const placeOrder = async (req, res, next) => {
       updatedProducts.push(item);
     }
 
+    // Clear cart after order creation
     cart.items = [];
     await cart.save();
 
@@ -176,9 +199,137 @@ const placeOrder = async (req, res, next) => {
 
     return res.status(201).json({
       success: true,
-      message: "Order placed successfully.",
+      message: "Order created successfully.",
+
+      order: populatedOrder,
+
+      // Frontend Razorpay Checkout details
+      razorpay: razorpayOrder
+        ? {
+            keyId: process.env.RAZORPAY_KEY_ID,
+            orderId: razorpayOrder.id,
+            amount: razorpayOrder.amount,
+            currency: razorpayOrder.currency
+          }
+        : null
+    });
+
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc Verify Razorpay payment
+// @route POST /api/orders/verify-payment
+// @access Private
+const verifyRazorpayPayment = async (req, res, next) => {
+  try {
+    const {
+      orderId,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature
+    } = req.body;
+
+    if (
+      !orderId ||
+      !razorpay_order_id ||
+      !razorpay_payment_id ||
+      !razorpay_signature
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment verification details are required."
+      });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid order ID."
+      });
+    }
+
+    const order = await Order.findOne({
+      _id: orderId,
+      user: req.user._id
+    });
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found."
+      });
+    }
+
+    if (order.paymentMethod !== "razorpay") {
+      return res.status(400).json({
+        success: false,
+        message: "This order does not use Razorpay."
+      });
+    }
+
+    if (order.razorpayOrderId !== razorpay_order_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Razorpay order ID does not match."
+      });
+    }
+
+    if (order.orderStatus === "cancelled") {
+      return res.status(400).json({
+        success: false,
+        message: "This order has been cancelled."
+      });
+    }
+
+    // Verify Razorpay signature
+    const generatedSignature = crypto
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest("hex");
+
+    const generatedBuffer = Buffer.from(generatedSignature);
+    const receivedBuffer = Buffer.from(razorpay_signature);
+
+    const isAuthentic =
+      generatedBuffer.length === receivedBuffer.length &&
+      crypto.timingSafeEqual(generatedBuffer, receivedBuffer);
+
+    if (!isAuthentic) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment signature."
+      });
+    }
+
+    // Update order only once
+    if (order.paymentStatus !== "paid") {
+      order.paymentStatus = "paid";
+      order.orderStatus = "confirmed";
+      order.razorpayPaymentId = razorpay_payment_id;
+      order.razorpaySignature = razorpay_signature;
+
+      for (const item of order.items) {
+        if (item.sellerStatus === "pending") {
+          item.sellerStatus = "confirmed";
+        }
+      }
+
+      await order.save();
+    }
+
+    const populatedOrder = await Order.findById(order._id)
+      .populate("user", "name email")
+      .populate("items.product", "name images")
+      .populate("items.seller", "storeName");
+
+    return res.status(200).json({
+      success: true,
+      message: "Payment verified successfully.",
       order: populatedOrder
     });
+
   } catch (error) {
     next(error);
   }
@@ -327,6 +478,7 @@ const cancelOrder = async (req, res, next) => {
       message: "Order cancelled successfully.",
       order: populatedOrder
     });
+
   } catch (error) {
     next(error);
   } finally {
@@ -338,6 +490,7 @@ const cancelOrder = async (req, res, next) => {
 
 module.exports = {
   placeOrder,
+  verifyRazorpayPayment,
   getMyOrders,
   getOrderById,
   cancelOrder
